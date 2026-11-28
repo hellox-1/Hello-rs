@@ -1,0 +1,15 @@
+[package]
+name = "Hello-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+
+[lib]
+name = "hello_rs"
+path = "src/lib.rs"
+
+[dev-dependencies]
+tempfile = "3"
