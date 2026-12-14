@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 eframe = "0.31"
 rfd = "0.15"
+semver = "1"
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }
 
 [lib]
 name = "hello_rs"

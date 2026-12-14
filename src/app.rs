@@ -1,8 +1,15 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
 
 use eframe::egui::{self, Key, TextStyle};
 
 use crate::document::Document;
+
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/hellox-1/Hello-rs/releases/latest";
 
 enum PendingAction {
     Open(PathBuf),
@@ -10,10 +17,26 @@ enum PendingAction {
     Quit,
 }
 
+struct ReleaseInfo {
+    version: semver::Version,
+    url: String,
+}
+
+enum UpdateStatus {
+    Checking,
+    Available(ReleaseInfo),
+    UpToDate,
+    NoReleases,
+    Failed(String),
+}
+
 pub struct HelloRsApp {
     document: Document,
     status: String,
     pending_action: Option<PendingAction>,
+    update_status: Option<UpdateStatus>,
+    update_receiver: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
+    update_check_started: bool,
 }
 
 impl HelloRsApp {
@@ -22,6 +45,9 @@ impl HelloRsApp {
             document: Document::new(),
             status: String::from("Ready"),
             pending_action: None,
+            update_status: None,
+            update_receiver: None,
+            update_check_started: false,
         };
         if let Some(path) = path {
             app.open_path(path);
@@ -156,10 +182,95 @@ impl HelloRsApp {
             self.request_action(PendingAction::Open(path), ctx);
         }
     }
+
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        if matches!(self.update_status, Some(UpdateStatus::Checking)) {
+            return;
+        }
+
+        self.update_status = Some(UpdateStatus::Checking);
+        let (sender, receiver) = mpsc::channel();
+        self.update_receiver = Some(receiver);
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let result = fetch_latest_release();
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive_update_check(&mut self) {
+        let result = match self.update_receiver.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err("Update check stopped unexpectedly.".to_string())
+            }
+            None => return,
+        };
+        self.update_receiver = None;
+
+        self.update_status = Some(match result {
+            Ok(Some(release)) if release.version > app_version() => {
+                UpdateStatus::Available(release)
+            }
+            Ok(Some(_)) => UpdateStatus::UpToDate,
+            Ok(None) => UpdateStatus::NoReleases,
+            Err(error) => UpdateStatus::Failed(error),
+        });
+    }
+
+    fn show_update_notice(&mut self, ctx: &egui::Context) {
+        let Some(status) = &self.update_status else {
+            return;
+        };
+
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("update_notice")
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(44, 49, 59)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| match status {
+                    UpdateStatus::Checking => {
+                        ui.spinner();
+                        ui.label("Checking for updates...");
+                    }
+                    UpdateStatus::Available(release) => {
+                        ui.label(format!("Hello-rs {} is available.", release.version));
+                        if ui.button("View release").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(&release.url));
+                        }
+                        dismiss = ui.button("Dismiss").clicked();
+                    }
+                    UpdateStatus::UpToDate => {
+                        ui.label("Hello-rs is up to date.");
+                        dismiss = ui.button("Dismiss").clicked();
+                    }
+                    UpdateStatus::NoReleases => {
+                        ui.label("No releases have been published yet.");
+                        dismiss = ui.button("Dismiss").clicked();
+                    }
+                    UpdateStatus::Failed(error) => {
+                        ui.label(format!("Update check failed: {error}"));
+                        dismiss = ui.button("Dismiss").clicked();
+                    }
+                });
+            });
+
+        if dismiss {
+            self.update_status = None;
+        }
+    }
 }
 
 impl eframe::App for HelloRsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.update_check_started {
+            self.update_check_started = true;
+            self.check_for_updates(ctx);
+        }
+        self.receive_update_check();
+
         if ctx.input(|input| input.viewport().close_requested()) && self.document.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_action = Some(PendingAction::Quit);
@@ -187,8 +298,19 @@ impl eframe::App for HelloRsApp {
                     if ui.button("Quit").clicked() {
                         self.request_action(PendingAction::Quit, ctx);
                     }
+                    if ui
+                        .add_enabled(
+                            !matches!(self.update_status, Some(UpdateStatus::Checking)),
+                            egui::Button::new("Check for updates"),
+                        )
+                        .clicked()
+                    {
+                        self.check_for_updates(ctx);
+                    }
                 });
             });
+
+        self.show_update_notice(ctx);
 
         egui::TopBottomPanel::bottom("status")
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(35, 38, 45)))
@@ -224,5 +346,71 @@ impl eframe::App for HelloRsApp {
         if self.pending_action.is_some() {
             self.show_unsaved_dialog(ctx);
         }
+    }
+}
+
+fn app_version() -> semver::Version {
+    semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .expect("Cargo package version must be valid semantic versioning")
+}
+
+fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
+    let response = match ureq::get(LATEST_RELEASE_URL)
+        .set("User-Agent", "Hello-rs")
+        .timeout(Duration::from_secs(10))
+        .call()
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let release: serde_json::Value = response
+        .into_json()
+        .map_err(|error| format!("Could not read release information: {error}"))?;
+
+    parse_release_info(release).map(Some)
+}
+
+fn parse_release_info(release: serde_json::Value) -> Result<ReleaseInfo, String> {
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| "The latest release has no version tag.".to_string())?;
+    let version = semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+        .map_err(|error| format!("Invalid release version '{tag}': {error}"))?;
+    let url = release["html_url"]
+        .as_str()
+        .ok_or_else(|| "The latest release has no release page URL.".to_string())?
+        .to_string();
+    if !url.starts_with("https://github.com/hellox-1/Hello-rs/releases/") {
+        return Err("The latest release has an unexpected URL.".to_string());
+    }
+
+    Ok(ReleaseInfo { version, url })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_tagged_release_and_validates_release_url() {
+        let release = parse_release_info(json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hellox-1/Hello-rs/releases/tag/v0.2.0"
+        }))
+        .expect("valid release should parse");
+
+        assert_eq!(release.version, semver::Version::new(0, 2, 0));
+    }
+
+    #[test]
+    fn rejects_release_urls_outside_the_project() {
+        let result = parse_release_info(json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://example.com/download"
+        }));
+
+        assert!(result.is_err());
     }
 }
